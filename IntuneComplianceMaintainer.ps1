@@ -126,10 +126,26 @@ $SendUserNotificationEmail = $false
 # send as (see Mail.Send permission + Exchange Online Application Access Policy in the README).
 $EmailSenderAddress = "<sender-mailbox@yourtenant.onmicrosoft.com>"
 
-# Safety limit: if more devices than this would be notified in one run, Block 3 sends nothing
-# at all and logs an error instead. Protects against a mass mailing caused by a wrong target
-# version or a misconfiguration. Raise it deliberately if your environment really needs more.
+# Contact named at the end of the email ("Bei Fragen wenden Sie sich bitte an ..."). Leave empty
+# to omit that line.
+$EmailContactAddress = ""
+
+# Remembers who was notified about which finding, so a daily run does not send the same email
+# every day. A device is emailed again only if its finding changes (e.g. Warn -> Block, or a
+# higher required version) or after $NotificationReminderDays as a reminder. Devices that are
+# compliant again are removed from the file. Only written when emails are really sent
+# ($DryRun = $false) - a test run never suppresses a real email later.
+$NotificationStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-NotificationState.json"
+$NotificationReminderDays  = 7
+
+# Throttle: at most this many emails per run (Block findings first). The rest are sent on the
+# next runs - logged as WARN, not as an error.
 $MaxNotificationsPerRun = 50
+
+# Safety stop: if more than this share of all devices in the report is non-compliant, Block 3
+# sends nothing and logs an error - that points to a wrong target version rather than to real
+# outdated devices. Only applies from 20 devices upward.
+$MaxNonCompliantShare = 0.9
 
 # --------------------------- Script Variables ---------------------------
 # Platform slugs (endoflife.date API product names)
@@ -619,6 +635,22 @@ function Resolve-CadenceTargets {
     WarningEffectiveDate   = $newestRelease.AddDays($CadenceDaysWarning)
     RequiredEffectiveDate  = $newestRelease.AddDays($CadenceDays)
   }
+}
+
+function Get-ExpectedBlockDate {
+  # For the notification email: the date from which a device with $InstalledVersion will be
+  # blocked if it is not updated = the earliest Block deadline (release date + $CadenceDays) of a
+  # known version higher than the installed one. Returns $null if unknown or not in the future -
+  # the email then promises no date.
+  param([hashtable]$State,[string]$Platform,[string]$InstalledVersion,[int]$CadenceDays,[datetime]$Now)
+  if (-not $State -or -not $State[$Platform] -or -not $InstalledVersion) { return $null }
+  $dates = @(foreach ($v in $State[$Platform].Versions) {
+    $cmp = Compare-OsVersion $v.Version $InstalledVersion
+    if ($null -ne $cmp -and $cmp -gt 0) { ([datetime]$v.ReleaseDate).AddDays($CadenceDays).Date }
+  }) | Sort-Object
+  $first = $dates | Select-Object -First 1
+  if ($first -and $first -gt $Now) { return $first }
+  return $null
 }
 
 function Get-LatestOsVersion {
@@ -1151,42 +1183,117 @@ function Get-UserMailAddress {
   }
 }
 
+function Get-NotificationState {
+  # Who was notified about what: @{ "upn|device" = @{RuleType; RequiredVersion; LastSent} }.
+  param([string]$Path)
+  $state = @{}
+  if (-not $Path -or -not (Test-Path -Path $Path)) { return $state }
+  try {
+    $raw = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
+    foreach ($prop in $raw.PSObject.Properties) {
+      $state[$prop.Name] = @{
+        RuleType        = "$($prop.Value.RuleType)"
+        RequiredVersion = "$($prop.Value.RequiredVersion)"
+        LastSent        = (ConvertTo-StateDate $prop.Value.LastSent)
+      }
+    }
+  } catch {
+    Write-Log "Could not read notification state file '$Path' ($($_.Exception.Message)) - treating every device as not yet notified." "WARN"
+  }
+  return $state
+}
+
+function Save-NotificationState {
+  param([hashtable]$State,[string]$Path)
+  try {
+    $dir = Split-Path -Path $Path -Parent
+    if ($dir -and -not (Test-Path -Path $dir)) { New-Item -Path $dir -ItemType Directory -Force | Out-Null }
+    $serializable = [ordered]@{}
+    foreach ($key in ($State.Keys | Sort-Object)) {
+      $e = $State[$key]
+      $serializable[$key] = [ordered]@{
+        RuleType        = $e.RuleType
+        RequiredVersion = $e.RequiredVersion
+        LastSent        = ([datetime]$e.LastSent).ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
+      }
+    }
+    $json = if ($serializable.Count -gt 0) { $serializable | ConvertTo-Json -Depth 4 } else { "{}" }
+    $json | Set-Content -Path $Path -Encoding UTF8
+  } catch {
+    Write-Log "Could not save notification state file '$Path': $($_.Exception.Message)" "ERROR"
+  }
+}
+
+function Get-NotificationKey {
+  param($Row)
+  return "$("$($Row.UserPrincipalName)".ToLowerInvariant())|$($Row.DeviceName)"
+}
+
+function Select-NotificationsToSend {
+  # Decides which of the non-compliant devices get an email this run. Due: never notified, the
+  # finding changed (rule type or required version), or the last email is $ReminderDays old.
+  # Block/Compliance findings go first; at most $MaxPerRun are returned, the rest are deferred.
+  param($Candidates,[hashtable]$State,[datetime]$Now,[int]$ReminderDays,[int]$MaxPerRun)
+  $due = New-Object System.Collections.Generic.List[object]
+  $notDue = 0
+  foreach ($row in $Candidates) {
+    $prev = $State[(Get-NotificationKey $row)]
+    $isDue = (-not $prev) -or ($prev.RuleType -ne $row.RuleType) -or ($prev.RequiredVersion -ne "$($row.RequiredVersion)") -or
+             ($Now -ge ([datetime]$prev.LastSent).AddDays($ReminderDays))
+    if ($isDue) { $due.Add($row) } else { $notDue++ }
+  }
+  $ordered = @($due | Sort-Object -Property @{ Expression = { if ($_.RuleType -eq "AppProtection-Warn") { 1 } else { 0 } } },
+                                             @{ Expression = { Get-NotificationKey $_ } })
+  $send = @($ordered | Select-Object -First $MaxPerRun)
+  return [pscustomobject]@{
+    ToSend   = $send
+    NotDue   = $notDue
+    Deferred = [math]::Max(0, $ordered.Count - $send.Count)
+  }
+}
+
 function Send-DeviceComplianceNotification {
   # Sends ONE individual email to the device owner. While $DryRun is $true, no email is sent -
   # the intended recipient/subject is logged instead.
   param(
     [string]$Token,[string]$FromAddress,[string]$ToAddress,[string]$DisplayName,
     [string]$DeviceName,[string]$Platform,[string]$InstalledVersion,[string]$RequiredVersion,
-    [string]$PolicyName,[string]$RuleType,[bool]$DryRun
+    [string]$RuleType,$BlockDate,[string]$ContactAddress,[bool]$DryRun
   )
 
   # Block 2 compares devices against the version that is CURRENTLY configured in the policy,
   # so the consequence already applies when this mail is sent. The text therefore describes
-  # the current state instead of promising a grace period.
+  # the current state. Only for a Warn finding it names the date from which access will be
+  # blocked ($BlockDate, see Get-ExpectedBlockDate) - if that date is unknown, no date is promised.
+  # The policy name is deliberately not mentioned - it means nothing to the user.
   $platformLabel = if ($Platform -eq "macOS") { "Mac" } elseif ($Platform -eq "iPadOS") { "iPad" } else { "iPhone/iPad" }
   $subject = "Bitte aktualisieren Sie Ihr $platformLabel ($DeviceName)"
+  $blockWhen = if ($BlockDate) { "ab dem $(([datetime]$BlockDate).ToString('dd.MM.yyyy'))" } else { "zu einem späteren Zeitpunkt" }
   $statusText = switch ($RuleType) {
     "AppProtection-Block" { "Deshalb ist der Zugriff auf Unternehmens-Apps auf diesem Gerät derzeit blockiert." }
-    "AppProtection-Warn"  { "Deshalb erhalten Sie beim Öffnen von Unternehmens-Apps eine Warnung. Ohne Update wird der Zugriff zu einem späteren Zeitpunkt blockiert." }
+    "AppProtection-Warn"  { "Deshalb erhalten Sie beim Öffnen von Unternehmens-Apps eine Warnung. Ohne Update wird der Zugriff $blockWhen blockiert." }
     default               { "Deshalb gilt das Gerät derzeit als nicht konform, und der Zugriff auf Unternehmensdaten kann eingeschränkt sein." }
   }
   $updatePath = if ($Platform -eq "macOS") { "Systemeinstellungen > Allgemein > Softwareupdate" } else { "Einstellungen > Allgemein > Softwareupdate" }
+  $contactText = if ($ContactAddress) { "`r`nBei Fragen wenden Sie sich bitte an $ContactAddress.`r`n" } else { "" }
 
   $body = @"
 Hallo $DisplayName,
 
 Ihr Gerät "$DeviceName" hat aktuell die Version $InstalledVersion installiert.
-Die Richtlinie "$PolicyName" verlangt mindestens Version $RequiredVersion.
+Die Geräterichtlinie verlangt mindestens Version $RequiredVersion.
 $statusText
 
 Bitte installieren Sie das Update so bald wie möglich ($updatePath).
-
+$contactText
 Mit freundlichen Grüßen
 IT-Support
 "@
 
   if ($DryRun) {
     Write-Log "[WouldSend] To: $ToAddress; Subject: $subject" "INFO"
+    # Full text only in DryRun, so a test run shows exactly what users would receive.
+    if ($VerboseLogging) { Write-Host ($body -replace "(?m)^", "    | ") }
     return [pscustomobject]@{To=$ToAddress;Subject=$subject;Action="WouldSend"}
   }
 
@@ -1545,15 +1652,57 @@ if ($SendUserNotificationEmail) {
     Write-Log "Found $($nonCompliantRows.Count) non-compliant row(s) = $($nonCompliant.Count) device(s) with a resolvable user to notify" "INFO"
 
     $emailResults = @()
-    if ($nonCompliant.Count -gt $MaxNotificationsPerRun) {
-      Write-Log "Block 3: $($nonCompliant.Count) devices would be notified, more than `$MaxNotificationsPerRun = $MaxNotificationsPerRun. No email is sent this run - check the report (wrong target version?) and raise the limit deliberately if this is correct." "ERROR"
+    $deviceTotal = @($deviceResults | Where-Object { $_.UserPrincipalName -and $_.UserPrincipalName -notlike "(*" } |
+      ForEach-Object { Get-NotificationKey $_ } | Sort-Object -Unique).Count
+    $share = if ($deviceTotal -gt 0) { $nonCompliant.Count / $deviceTotal } else { 0 }
+    if ($deviceTotal -ge 20 -and $share -gt $MaxNonCompliantShare) {
+      Write-Log ("Block 3: {0} of {1} devices ({2:P0}) are non-compliant, more than `$MaxNonCompliantShare = {3:P0}. No email is sent this run - check the report (wrong target version?) and raise the limit deliberately if this is correct." -f $nonCompliant.Count, $deviceTotal, $share, $MaxNonCompliantShare) "ERROR"
     } else {
-      foreach ($row in $nonCompliant) {
+      $notificationState = Get-NotificationState -Path $NotificationStateFilePath
+      $selection = Select-NotificationsToSend -Candidates $nonCompliant -State $notificationState -Now $now -ReminderDays $NotificationReminderDays -MaxPerRun $MaxNotificationsPerRun
+      Write-Log "Block 3: $($selection.ToSend.Count) email(s) due this run, $($selection.NotDue) device(s) already notified recently (reminder after $NotificationReminderDays days)" "INFO"
+      if ($selection.Deferred -gt 0) {
+        Write-Log "Block 3: $($selection.Deferred) further email(s) deferred to the next run(s) - more than `$MaxNotificationsPerRun = $MaxNotificationsPerRun due." "WARN"
+      }
+      # Version history for the block date in Warn emails: the one Block 1 just updated, or the
+      # state file if Block 1 did not run.
+      $mailVersionState = if ($RunPolicyMaintenance -and $versionState) { $versionState } else { Get-VersionState -Path $VersionStateFilePath }
+      # A block date is only promised if the policy actually has a Block value configured.
+      $policyHasBlock = @{}
+      foreach ($row in $selection.ToSend) {
         $token = Update-GraphTokenIfNeeded -CurrentToken $token
+        $blockDate = $null
+        if ($row.RuleType -eq "AppProtection-Warn") {
+          if (-not $policyHasBlock.ContainsKey($row.PolicyId)) {
+            try {
+              $policyHasBlock[$row.PolicyId] = [bool](Get-AppProtectionPolicyInfo -Token $token -PolicyId $row.PolicyId).CurrentRequired
+            } catch {
+              $policyHasBlock[$row.PolicyId] = $false
+            }
+          }
+          if ($policyHasBlock[$row.PolicyId]) {
+            $blockDate = Get-ExpectedBlockDate -State $mailVersionState -Platform $row.Platform -InstalledVersion $row.InstalledVersion -CadenceDays $CadenceDays -Now $now
+          }
+        }
         $userInfo = Get-UserMailAddress -Token $token -UserPrincipalName $row.UserPrincipalName
-        $emailResults += Send-DeviceComplianceNotification -Token $token -FromAddress $EmailSenderAddress -ToAddress $userInfo.Mail -DisplayName $userInfo.DisplayName `
+        $mailResult = Send-DeviceComplianceNotification -Token $token -FromAddress $EmailSenderAddress -ToAddress $userInfo.Mail -DisplayName $userInfo.DisplayName `
           -DeviceName $row.DeviceName -Platform $row.Platform -InstalledVersion $row.InstalledVersion -RequiredVersion $row.RequiredVersion `
-          -PolicyName $row.PolicyName -RuleType $row.RuleType -DryRun $DryRun
+          -RuleType $row.RuleType -BlockDate $blockDate -ContactAddress $EmailContactAddress -DryRun $DryRun
+        $emailResults += $mailResult
+        if ($mailResult.Action -eq "Sent") {
+          $notificationState[(Get-NotificationKey $row)] = @{ RuleType = $row.RuleType; RequiredVersion = "$($row.RequiredVersion)"; LastSent = $now }
+        }
+      }
+
+      if (-not $DryRun) {
+        # Devices that are no longer non-compliant are forgotten, so they are emailed right away
+        # if they fall behind again later.
+        $currentKeys = @{}
+        foreach ($row in $nonCompliant) { $currentKeys[(Get-NotificationKey $row)] = $true }
+        foreach ($key in @($notificationState.Keys)) {
+          if (-not $currentKeys.ContainsKey($key)) { $notificationState.Remove($key) }
+        }
+        Save-NotificationState -State $notificationState -Path $NotificationStateFilePath
       }
     }
 
@@ -1561,7 +1710,7 @@ if ($SendUserNotificationEmail) {
     if ($emailResults.Count -gt 0) {
       $emailResults | Format-Table -Property To,Subject,Action,Error -AutoSize
     } else {
-      Write-Output "[MAIN] No notifications were needed (no non-compliant devices with a resolvable user)."
+      Write-Output "[MAIN] No emails this run (none due, or none allowed - see the Block 3 lines above)."
     }
   }
 } else {

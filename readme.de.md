@@ -98,7 +98,11 @@ $DeviceComplianceReportPath        = "C:\Reports"
 
 $SendUserNotificationEmail = $false           # setzt $CheckDeviceCompliance = $true voraus
 $EmailSenderAddress        = "<sender-postfach@euretenant.onmicrosoft.com>"
-$MaxNotificationsPerRun    = 50               # Sicherheitsgrenze: darüber verschickt Block 3 nichts und meldet einen Fehler
+$EmailContactAddress       = ""                 # Ansprechpartner in der E-Mail ("Bei Fragen ..."), leer = keine Zeile
+$NotificationStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-NotificationState.json"  # wer wann wozu angeschrieben wurde
+$NotificationReminderDays  = 7                # gleicher Befund: Erinnerung nach so vielen Tagen
+$MaxNotificationsPerRun    = 50               # Drosselung: höchstens so viele E-Mails pro Lauf, der Rest folgt in den nächsten Läufen
+$MaxNonCompliantShare      = 0.9              # Notbremse: über diesem Anteil nicht-konformer Geräte keine E-Mail
 ```
 
 ### Logging und Exit-Code
@@ -144,8 +148,10 @@ Compliance-Richtlinien haben nur das eine Feld `osMinimumVersion` und nutzen aus
 Nutzt die Geräteliste aus Block 2, filtert auf `Compliant = "No"`-Zeilen mit auflösbarem Benutzer, ermittelt für jeden Benutzer die echte primäre SMTP-Adresse über `/users/{upn}` (Fallback auf die UPN, falls die Abfrage fehlschlägt — UPN und primäre E-Mail-Adresse sind nicht immer identisch, z. B. bei einem lokalen `.local`-UPN-Suffix), und verschickt eine individuelle E-Mail pro Gerät über `/users/{sender}/sendMail`.
 
 - **Eine E-Mail pro Gerät:** Die Zeilen werden zuerst nach Benutzer und Gerät gruppiert (der App-Protection-Report hat eine Zeile pro App, und ein Gerät kann zusätzlich unter einer Compliance-Richtlinie auftauchen). Verschickt wird der schwerwiegendste Befund: Block/Compliance vor Warn, dann die höchste geforderte Version.
-- **Inhalt:** Betreff und Update-Pfad passen zur Plattform (iPhone/iPad oder Mac). Weil Geräte mit der *aktuell* eingestellten Version verglichen werden, beschreibt die E-Mail den aktuellen Zustand (Zugriff blockiert / Warnung wird angezeigt / Gerät nicht konform) und verspricht keine Frist.
-- **Sicherheitsgrenze:** Würden mehr als `$MaxNotificationsPerRun` Geräte angeschrieben, wird gar keine E-Mail verschickt und ein `ERROR` geloggt — Schutz vor einem Massenversand durch eine falsche Zielversion.
+- **Inhalt:** Betreff und Update-Pfad passen zur Plattform (iPhone/iPad oder Mac). Weil Geräte mit der *aktuell* eingestellten Version verglichen werden, beschreibt die E-Mail den aktuellen Zustand (Zugriff blockiert / Warnung wird angezeigt / Gerät nicht konform). Der Name der Richtlinie wird nicht genannt („Die Geräterichtlinie verlangt …“). Eine Warn-E-Mail nennt das Datum, ab dem der Zugriff blockiert wird: die früheste Block-Frist (Release-Datum + `$CadenceDays`) einer bekannten Version, die höher ist als die installierte — und nur, wenn in der Richtlinie überhaupt ein Block-Wert konfiguriert ist; sonst steht dort „zu einem späteren Zeitpunkt“. Ist `$EmailContactAddress` gesetzt, endet die E-Mail mit einer Zeile, die diese Adresse nennt. Mit `$DryRun = $true` und `$VerboseLogging = $true` steht der vollständige Text jeder E-Mail im Log.
+- **Keine täglichen Wiederholungen:** Die Datei `$NotificationStateFilePath` merkt sich, wer zu welchem Befund angeschrieben wurde. Ein Gerät bekommt erst wieder eine E-Mail, wenn sich der Befund ändert (Warn → Block oder eine höhere geforderte Version) oder als Erinnerung nach `$NotificationReminderDays` Tagen. Wieder konforme Geräte werden aus der Datei entfernt. Die Datei wird nur geschrieben, wenn wirklich E-Mails verschickt werden — ein `$DryRun`-Lauf unterdrückt nie eine spätere echte E-Mail.
+- **Drosselung:** Höchstens `$MaxNotificationsPerRun` E-Mails pro Lauf, Block-Befunde zuerst. Der Rest folgt in den nächsten Läufen und wird als `WARN` geloggt (kein Fehler) — ein großer, korrekter Schritt (z. B. Warn für viele Geräte auf einmal angehoben) stoppt also nicht mehr alle E-Mails.
+- **Notbremse:** Ist mehr als der Anteil `$MaxNonCompliantShare` aller Geräte im Bericht nicht konform (ab 20 Geräten), wird gar keine E-Mail verschickt und ein `ERROR` geloggt — das deutet eher auf eine falsche Zielversion hin als auf wirklich veraltete Geräte.
 - `sendMail` wird nur bei 429/503 wiederholt, damit ein Timeout nicht dazu führt, dass dieselbe E-Mail zweimal verschickt wird. Die E-Mail wird als UTF-8 gesendet, damit Umlaute auch unter Windows PowerShell 5.1 richtig ankommen.
 
 ## Unbeaufsichtigter Betrieb (geplante Aufgabe)
@@ -192,6 +198,7 @@ Der Wrapper schreibt das Log als UTF-8 und meldet einen Lauf als `Failed` (Exit-
 - Prioritäts-Bug bei der Eigenschaftssuche behoben, der beim Aufbau der Benachrichtigungsempfänger einen Anzeigenamen statt einer E-Mail-Adresse hätte auswählen können
 - Dauerhafte Versionsverfolgung ergänzt (`$VersionStateFilePath`): Eine überholte Zielversion wird zur Warn-Zielversion befördert statt übersprungen, sodass Warn auch bei häufigen Releases weiter vorankommt
 - Fristregel überarbeitet (2026-12): Die Statusdatei führt eine Liste aller gesehenen Versionen; Warn und Block nehmen jeweils die neueste Version, die alt genug ist. Eine neue Version startet die Block-Zählung nicht mehr neu (vorher wurde Block dadurch praktisch nie angehoben), und Warn springt nicht mehr auf eine Version, die jünger als `$CadenceDaysWarning` ist. Alte Statusdateien beginnen neu
+- Benachrichtigungs-E-Mails (2026-12): kein Richtlinienname mehr im Text, Warn-E-Mails nennen das Sperrdatum, optionale Zeile mit Ansprechpartner (`$EmailContactAddress`); eine Statusdatei verhindert tägliche Wiederholungen (Erinnerung nach `$NotificationReminderDays`); `$MaxNotificationsPerRun` drosselt jetzt statt alle E-Mails zu stoppen, eigene Notbremse über den Anteil nicht-konformer Geräte (`$MaxNonCompliantShare`)
 - `Setup-IntuneComplianceMaintainerTask.ps1` und den Logging-Wrapper `Invoke-IntuneComplianceMaintainerWithLogging.ps1` für unbeaufsichtigte tägliche Läufe ergänzt
 - Härtung nach Code-Review (2026-11): Daten von endoflife.date werden geprüft; Typ der Compliance-Richtlinie wird vor dem Schreiben geprüft; Fehler pro Richtlinie statt Abbruch des Laufs; robuster Versionsvergleich (macOS-Build-Zusatz, `18.5` = `18.5.0`, einstellige Versionen); Paging für Gerätestatus; Block und Warn werden pro Gerät ausgewertet; eine E-Mail pro Gerät mit Sicherheitsgrenze und einem Text, der zum aktuellen Zustand passt; E-Mail-Text als UTF-8; Wiederholung nur bei vorübergehenden Fehlern; Token-Erneuerung; Exit-Code 1 bei Fehlern; Zertifikat auch aus `LocalMachine\My`; temporäre Dateien des Report-Exports werden immer entfernt; Formelschutz in der CSV; minimale Rechte als Standard im Grant-Skript
 

@@ -97,7 +97,11 @@ $DeviceComplianceReportPath        = "C:\Reports"
 
 $SendUserNotificationEmail = $false           # requires $CheckDeviceCompliance = $true
 $EmailSenderAddress        = "<sender-mailbox@yourtenant.onmicrosoft.com>"
-$MaxNotificationsPerRun    = 50               # safety limit: above this, Block 3 sends nothing and logs an error
+$EmailContactAddress       = ""                 # contact named in the email ("Bei Fragen ..."), empty = no line
+$NotificationStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-NotificationState.json"  # who was emailed about what
+$NotificationReminderDays  = 7                # same finding: reminder email after this many days
+$MaxNotificationsPerRun    = 50               # throttle: at most this many emails per run, the rest follow on the next runs
+$MaxNonCompliantShare      = 0.9              # safety stop: above this share of non-compliant devices, no email at all
 ```
 
 ### Logging and exit code
@@ -143,8 +147,10 @@ Compliance policies only have the single `osMinimumVersion` field and use `$Cade
 Reuses Block 2's device list, filters to `Compliant = "No"` rows with a resolvable user, looks up each user's real primary SMTP address via `/users/{upn}` (falls back to the UPN if the lookup fails — UPN and primary email are not always the same, e.g. with an on-prem `.local` UPN suffix), and sends one individual email per device via `/users/{sender}/sendMail`.
 
 - **One email per device:** rows are grouped by user and device first (the App Protection report has one row per app, and a device can also appear under a Compliance policy). The most serious finding is sent: Block/Compliance before Warn, then the highest required version.
-- **Content:** subject and update path match the platform (iPhone/iPad or Mac). Because devices are compared against the version that is *currently* configured, the email describes the current state (access blocked / warning shown / device non-compliant) and does not promise a grace period.
-- **Safety limit:** if more than `$MaxNotificationsPerRun` devices would be notified, no email is sent at all and an `ERROR` is logged — protection against a mass mailing caused by a wrong target version.
+- **Content:** subject and update path match the platform (iPhone/iPad or Mac). Because devices are compared against the version that is *currently* configured, the email describes the current state (access blocked / warning shown / device non-compliant). The policy name is not mentioned ("Die Geräterichtlinie verlangt ..."). A Warn email names the date from which access will be blocked: the earliest Block deadline (release date + `$CadenceDays`) of a known version higher than the installed one, and only if the policy has a Block value configured — otherwise it says "zu einem späteren Zeitpunkt". If `$EmailContactAddress` is set, the email ends with a line naming it. With `$DryRun = $true` and `$VerboseLogging = $true`, the full text of each email is written to the log.
+- **No daily repeats:** the file `$NotificationStateFilePath` records who was emailed about which finding. A device gets another email only if its finding changes (Warn → Block, or a higher required version) or as a reminder after `$NotificationReminderDays` days. Devices that are compliant again are removed from the file. The file is only written when emails are really sent — a `$DryRun` run never suppresses a real email later.
+- **Throttle:** at most `$MaxNotificationsPerRun` emails per run, Block findings first. The rest are sent on the next runs and logged as `WARN` (not an error), so a large legitimate step (e.g. Warn raised for many devices at once) no longer stops all emails.
+- **Safety stop:** if more than `$MaxNonCompliantShare` of all devices in the report (from 20 devices upward) are non-compliant, no email is sent at all and an `ERROR` is logged — that points to a wrong target version rather than to real outdated devices.
 - `sendMail` is only retried on 429/503, so a timeout cannot lead to the same email being sent twice. The email is sent as UTF-8, so umlauts arrive correctly also under Windows PowerShell 5.1.
 
 ## Running unattended (Scheduled Task)
@@ -191,6 +197,7 @@ The wrapper writes the log as UTF-8 and reports a run as `Failed` (exit code 1) 
 - Fixed a property-lookup priority bug that could pick a display name instead of an email address when building notification recipients
 - Added persistent version tracking (`$VersionStateFilePath`): a superseded target version is promoted to the Warn target instead of being skipped, so Warn keeps advancing during periods of frequent releases
 - Cadence rule reworked (2026-12): the state file keeps a history of all versions seen; Warn and Block each use the newest version that is old enough. A new release no longer restarts the Block countdown (which previously meant Block was practically never raised) and Warn no longer jumps to a version younger than `$CadenceDaysWarning`. Old state files start fresh
+- Notification emails (2026-12): no policy name in the text, Warn emails name the block date, optional contact line (`$EmailContactAddress`); a notification state file prevents daily repeats (reminder after `$NotificationReminderDays`); `$MaxNotificationsPerRun` now throttles instead of stopping all emails, with a separate safety stop on the share of non-compliant devices (`$MaxNonCompliantShare`)
 - Added `Setup-IntuneComplianceMaintainerTask.ps1` and the logging wrapper `Invoke-IntuneComplianceMaintainerWithLogging.ps1` for unattended daily runs
 - Hardening after code review (2026-11): endoflife.date data validated; Compliance policy type checked before writing; errors per policy instead of aborting the run; robust version comparison (macOS build suffix, `18.5` = `18.5.0`, single-number versions); paging for device statuses; Block and Warn both evaluated per device; one email per device with a safety limit and a text that matches the current state; UTF-8 email body; retries only on transient errors; token renewal; exit code 1 on errors; certificate also from `LocalMachine\My`; temp files of the report export always removed; CSV formula protection; least-privilege defaults in the grant script
 
