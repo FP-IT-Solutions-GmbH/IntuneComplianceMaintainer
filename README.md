@@ -80,7 +80,7 @@ $AllowDowngrade = $false
 $DryRun         = $true
 $ForceApply     = $false   # bypasses cadence, applies to both Warn and Block deadlines
 
-# Remembers per platform which OS version is being tracked toward the Block deadline
+# Remembers per platform every OS version seen, with its release date
 # (see "How it works"). Written on every run, even with $DryRun = $true.
 $VersionStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-VersionState.json"
 ```
@@ -110,14 +110,14 @@ At the end the script prints a `[SUMMARY]` line (policies, device rows, emails, 
 
 ### Block 1 — Policy Maintenance
 
-For each configured platform, the script fetches the latest OS version and release date from endoflife.date and keeps track of it in a small state file (`$VersionStateFilePath`). The version being tracked is the **target version**; two independent deadlines are computed from its release date:
+For each configured platform, the script fetches the latest OS version and release date from endoflife.date. endoflife.date only reports the single newest version, so the script keeps its own history in a small state file (`$VersionStateFilePath`): every version it has seen, with its release date. Because it runs daily, it sees every release. From that list:
 
-- `WarningEffectiveDate = ReleaseDate + $CadenceDaysWarning`
-- `RequiredEffectiveDate = ReleaseDate + $CadenceDays`
+- **Warn target** = the newest known version released at least `$CadenceDaysWarning` days ago
+- **Block target** = the newest known version released at least `$CadenceDays` days ago
 
-When a deadline has passed, the target version becomes due for that field (Warn or Block). If a **newer** version appears before the target's deadlines have passed, the previous target is promoted straight to the Warn target (instead of being skipped), and tracking switches to the new version for the Block countdown. Without this, frequent point releases would keep resetting the deadlines and Warn might never advance. Once the new target's own Warn deadline passes, it takes over the Warn field as well.
+Every version keeps its own deadline. A new release is only added to the list; it never restarts a countdown and never moves Warn ahead of its own deadline. (Earlier versions of the script restarted the Block countdown with every release — with Apple shipping an update every few weeks, a 90-day Block deadline was never reached.) Versions older than the current Block target are removed from the list. If the script did not run for a while, it only knows the versions it saw, so it may skip intermediate versions — it never raises a field sooner than the rule allows.
 
-The state file is plain bookkeeping and is written on every run, including `$DryRun = $true`; only the actual policy writes respect `$DryRun`. Deleting the file simply restarts tracking from the current latest version. When testing a copy of the script, point `$VersionStateFilePath` to a separate file so test runs don't change the state of the real one.
+The state file is plain bookkeeping and is written on every run, including `$DryRun = $true`; only the actual policy writes respect `$DryRun`. Deleting the file simply restarts tracking from the current latest version (nothing is due until that version reaches its deadlines). A state file in the old format of earlier script versions is treated the same way, with a `WARN` line in the log. When testing a copy of the script, point `$VersionStateFilePath` to a separate file so test runs don't change the state of the real one.
 
 Each App Protection policy's `minimumWarningOsVersion` (Warn) and `minimumRequiredOsVersion` (Block) fields are then evaluated **independently** against their own deadline. A policy can end up with only the Warn field updated in a given run while Block is not yet due — this is expected, and shows up as `Updated (nur Warn - Block noch nicht faellig)` (or the reverse) rather than a plain `Updated`. Only fields that are already configured on the policy are ever touched — the script never turns on Block where only Warn existed, or vice versa.
 
@@ -125,7 +125,7 @@ Compliance policies only have the single `osMinimumVersion` field and use `$Cade
 
 **Safeguards in Block 1:**
 
-- The data from endoflife.date is validated before use: the version must look like a version number (e.g. `26.1` or `26.1.2`), and the release date must not lie in the future. A jump of more than one major version compared to the tracked version is refused, and the target version never moves backwards. If the check fails, no policy of that platform is changed and the policies get an `Error` row. If a new major version really is correct, delete the platform's entry in the state file.
+- The data from endoflife.date is validated before use: the version must look like a version number (e.g. `26.1` or `26.1.2`), and the release date must not lie in the future. A jump of more than one major version compared to the highest known version is refused, and a version older than one already known is ignored. If the check fails, no policy of that platform is changed and the policies get an `Error` row. If a new major version really is correct, delete the platform's entry in the state file.
 - Before writing a Compliance policy, its type is checked (`iosCompliancePolicy` for iOS/iPadOS, `macOSCompliancePolicy` for macOS). A policy of another platform, e.g. a Windows policy ID entered by mistake, is never written to.
 - Every policy is processed on its own: a deleted policy, a wrong ID or a missing permission gives an `Error` row for that policy, and the run continues with the next policy, platform and Blocks 2/3.
 - Version numbers are compared after normalization (see Block 2), so values like `17` or `26.1.0` don't break the comparison. An equal value is always `Skipped`, also with `$AllowDowngrade = $true`.
@@ -190,6 +190,7 @@ The wrapper writes the log as UTF-8 and reports a run as `Failed` (exit code 1) 
 - Added per-user individual email notification for non-compliant devices (Block 3), fully `$DryRun`-safe
 - Fixed a property-lookup priority bug that could pick a display name instead of an email address when building notification recipients
 - Added persistent version tracking (`$VersionStateFilePath`): a superseded target version is promoted to the Warn target instead of being skipped, so Warn keeps advancing during periods of frequent releases
+- Cadence rule reworked (2026-12): the state file keeps a history of all versions seen; Warn and Block each use the newest version that is old enough. A new release no longer restarts the Block countdown (which previously meant Block was practically never raised) and Warn no longer jumps to a version younger than `$CadenceDaysWarning`. Old state files start fresh
 - Added `Setup-IntuneComplianceMaintainerTask.ps1` and the logging wrapper `Invoke-IntuneComplianceMaintainerWithLogging.ps1` for unattended daily runs
 - Hardening after code review (2026-11): endoflife.date data validated; Compliance policy type checked before writing; errors per policy instead of aborting the run; robust version comparison (macOS build suffix, `18.5` = `18.5.0`, single-number versions); paging for device statuses; Block and Warn both evaluated per device; one email per device with a safety limit and a text that matches the current state; UTF-8 email body; retries only on transient errors; token renewal; exit code 1 on errors; certificate also from `LocalMachine\My`; temp files of the report export always removed; CSV formula protection; least-privilege defaults in the grant script
 

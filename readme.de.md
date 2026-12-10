@@ -81,7 +81,7 @@ $AllowDowngrade = $false
 $DryRun         = $true
 $ForceApply     = $false   # umgeht die Cadence, gilt für Warn- und Block-Frist gleichermaßen
 
-# Merkt sich je Plattform, welche OS-Version gerade auf die Block-Frist hin verfolgt wird
+# Merkt sich je Plattform jede gesehene OS-Version mit Erscheinungsdatum
 # (siehe "Funktionsweise"). Wird bei jedem Lauf geschrieben, auch mit $DryRun = $true.
 $VersionStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-VersionState.json"
 ```
@@ -111,14 +111,14 @@ Am Ende gibt das Skript eine `[SUMMARY]`-Zeile aus (Richtlinien, Gerätezeilen, 
 
 ### Block 1 — Policy Maintenance
 
-Für jede konfigurierte Plattform ruft das Skript die neueste OS-Version samt Release-Datum von endoflife.date ab und merkt sie sich in einer kleinen Statusdatei (`$VersionStateFilePath`). Die so verfolgte Version ist die **Zielversion**; aus ihrem Release-Datum entstehen zwei unabhängige Fristen:
+Für jede konfigurierte Plattform ruft das Skript die neueste OS-Version samt Release-Datum von endoflife.date ab. endoflife.date meldet immer nur die eine neueste Version, deshalb führt das Skript in einer kleinen Statusdatei (`$VersionStateFilePath`) eine eigene Liste: jede Version, die es gesehen hat, mit ihrem Release-Datum. Weil es täglich läuft, bekommt es jede Version mit. Aus dieser Liste ergibt sich:
 
-- `WarningEffectiveDate = ReleaseDate + $CadenceDaysWarning`
-- `RequiredEffectiveDate = ReleaseDate + $CadenceDays`
+- **Warn-Zielversion** = die neueste bekannte Version, die mindestens `$CadenceDaysWarning` Tage alt ist
+- **Block-Zielversion** = die neueste bekannte Version, die mindestens `$CadenceDays` Tage alt ist
 
-Ist eine Frist abgelaufen, wird die Zielversion für dieses Feld (Warn oder Block) fällig. Erscheint eine **neuere** Version, bevor die Fristen der Zielversion abgelaufen sind, wird die bisherige Zielversion sofort zur Warn-Zielversion (statt übersprungen zu werden), und die Verfolgung wechselt für den Block-Countdown auf die neue Version. Ohne diesen Mechanismus würden häufige Punkt-Releases die Fristen immer wieder zurücksetzen, und Warn käme womöglich nie voran. Sobald die Warn-Frist der neuen Zielversion abgelaufen ist, übernimmt sie auch das Warn-Feld.
+Jede Version behält ihre eigene Frist. Eine neue Version wird nur in die Liste aufgenommen; sie startet keine Zählung neu und lässt Warn nie vor der eigenen Frist springen. (Frühere Skriptversionen haben die Block-Zählung mit jeder neuen Version neu gestartet — weil Apple alle paar Wochen ein Update bringt, wurde eine 90-Tage-Frist so nie erreicht.) Versionen, die älter sind als die aktuelle Block-Zielversion, werden aus der Liste entfernt. Lief das Skript eine Zeit lang nicht, kennt es nur die Versionen, die es gesehen hat, und überspringt dazwischenliegende eventuell — ein Feld wird aber nie früher angehoben, als die Regel erlaubt.
 
-Die Statusdatei ist reine Buchführung und wird bei jedem Lauf geschrieben, auch mit `$DryRun = $true`; nur die eigentlichen Schreibzugriffe auf Richtlinien beachten `$DryRun`. Wird die Datei gelöscht, beginnt die Verfolgung einfach neu bei der aktuell neuesten Version. Beim Testen einer Kopie des Skripts `$VersionStateFilePath` auf eine eigene Datei setzen, damit Testläufe den Stand der echten Datei nicht verändern.
+Die Statusdatei ist reine Buchführung und wird bei jedem Lauf geschrieben, auch mit `$DryRun = $true`; nur die eigentlichen Schreibzugriffe auf Richtlinien beachten `$DryRun`. Wird die Datei gelöscht, beginnt die Verfolgung einfach neu bei der aktuell neuesten Version (fällig wird dann erst etwas, wenn diese Version ihre Fristen erreicht). Eine Statusdatei im alten Format früherer Skriptversionen wird genauso behandelt, mit einer `WARN`-Zeile im Log. Beim Testen einer Kopie des Skripts `$VersionStateFilePath` auf eine eigene Datei setzen, damit Testläufe den Stand der echten Datei nicht verändern.
 
 Die Felder `minimumWarningOsVersion` (Warn) und `minimumRequiredOsVersion` (Block) jeder App-Protection-Richtlinie werden dann **unabhängig voneinander** gegen ihre jeweilige Frist geprüft. Es kann also vorkommen, dass in einem Lauf nur das Warn-Feld aktualisiert wird, während Block noch nicht fällig ist — das ist so gewollt und erscheint als `Updated (nur Warn - Block noch nicht faellig)` (oder umgekehrt) statt eines einfachen `Updated`. Es werden nur Felder angefasst, die in der Richtlinie bereits konfiguriert sind — das Skript schaltet nie Block zu, wo bisher nur Warn existierte, oder umgekehrt.
 
@@ -126,7 +126,7 @@ Compliance-Richtlinien haben nur das eine Feld `osMinimumVersion` und nutzen aus
 
 **Schutzmechanismen in Block 1:**
 
-- Die Daten von endoflife.date werden vor der Verwendung geprüft: Die Version muss wie eine Versionsnummer aussehen (z. B. `26.1` oder `26.1.2`), das Release-Datum darf nicht in der Zukunft liegen. Ein Sprung um mehr als eine Hauptversion gegenüber der verfolgten Version wird abgelehnt, und die Zielversion geht nie rückwärts. Schlägt die Prüfung fehl, wird keine Richtlinie dieser Plattform geändert, und die Richtlinien erhalten eine `Error`-Zeile. Ist eine neue Hauptversion tatsächlich korrekt, den Eintrag der Plattform in der Statusdatei löschen.
+- Die Daten von endoflife.date werden vor der Verwendung geprüft: Die Version muss wie eine Versionsnummer aussehen (z. B. `26.1` oder `26.1.2`), das Release-Datum darf nicht in der Zukunft liegen. Ein Sprung um mehr als eine Hauptversion gegenüber der höchsten bekannten Version wird abgelehnt, und eine Version, die älter ist als eine bereits bekannte, wird ignoriert. Schlägt die Prüfung fehl, wird keine Richtlinie dieser Plattform geändert, und die Richtlinien erhalten eine `Error`-Zeile. Ist eine neue Hauptversion tatsächlich korrekt, den Eintrag der Plattform in der Statusdatei löschen.
 - Vor dem Schreiben einer Compliance-Richtlinie wird ihr Typ geprüft (`iosCompliancePolicy` für iOS/iPadOS, `macOSCompliancePolicy` für macOS). In eine Richtlinie einer anderen Plattform, z. B. eine versehentlich eingetragene Windows-Richtlinie, wird nie geschrieben.
 - Jede Richtlinie wird für sich verarbeitet: Eine gelöschte Richtlinie, eine falsche ID oder ein fehlendes Recht ergibt eine `Error`-Zeile für diese Richtlinie, und der Lauf geht mit der nächsten Richtlinie, Plattform und Block 2/3 weiter.
 - Versionsnummern werden nach einer Normalisierung verglichen (siehe Block 2), sodass Werte wie `17` oder `26.1.0` den Vergleich nicht stören. Ein gleicher Wert ist immer `Skipped`, auch mit `$AllowDowngrade = $true`.
@@ -191,6 +191,7 @@ Der Wrapper schreibt das Log als UTF-8 und meldet einen Lauf als `Failed` (Exit-
 - Individuelle E-Mail-Benachrichtigung pro Benutzer für nicht-konforme Geräte ergänzt (Block 3), vollständig `$DryRun`-sicher
 - Prioritäts-Bug bei der Eigenschaftssuche behoben, der beim Aufbau der Benachrichtigungsempfänger einen Anzeigenamen statt einer E-Mail-Adresse hätte auswählen können
 - Dauerhafte Versionsverfolgung ergänzt (`$VersionStateFilePath`): Eine überholte Zielversion wird zur Warn-Zielversion befördert statt übersprungen, sodass Warn auch bei häufigen Releases weiter vorankommt
+- Fristregel überarbeitet (2026-12): Die Statusdatei führt eine Liste aller gesehenen Versionen; Warn und Block nehmen jeweils die neueste Version, die alt genug ist. Eine neue Version startet die Block-Zählung nicht mehr neu (vorher wurde Block dadurch praktisch nie angehoben), und Warn springt nicht mehr auf eine Version, die jünger als `$CadenceDaysWarning` ist. Alte Statusdateien beginnen neu
 - `Setup-IntuneComplianceMaintainerTask.ps1` und den Logging-Wrapper `Invoke-IntuneComplianceMaintainerWithLogging.ps1` für unbeaufsichtigte tägliche Läufe ergänzt
 - Härtung nach Code-Review (2026-11): Daten von endoflife.date werden geprüft; Typ der Compliance-Richtlinie wird vor dem Schreiben geprüft; Fehler pro Richtlinie statt Abbruch des Laufs; robuster Versionsvergleich (macOS-Build-Zusatz, `18.5` = `18.5.0`, einstellige Versionen); Paging für Gerätestatus; Block und Warn werden pro Gerät ausgewertet; eine E-Mail pro Gerät mit Sicherheitsgrenze und einem Text, der zum aktuellen Zustand passt; E-Mail-Text als UTF-8; Wiederholung nur bei vorübergehenden Fehlern; Token-Erneuerung; Exit-Code 1 bei Fehlern; Zertifikat auch aus `LocalMachine\My`; temporäre Dateien des Report-Exports werden immer entfernt; Formelschutz in der CSV; minimale Rechte als Standard im Grant-Skript
 

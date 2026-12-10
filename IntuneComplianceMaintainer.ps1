@@ -87,15 +87,14 @@ $ForceApply            = $false
 # if this is $true AND $DryRun is $false.
 $RunPolicyMaintenance = $true
 
-# Persists which OS version is currently being tracked toward the Required/Block deadline, per
-# platform, across script runs. Without this, every run only ever looks at "the single latest
-# version right now" - if a newer version is released before an older one's own Required cadence
-# had elapsed, the older version would simply be skipped entirely, and Warning could end up
-# never firing for it. With this state file, when a newer version supersedes the one currently
-# being tracked, the previously-tracked version is immediately promoted to the Warning target
-# (rather than waiting on its own Warning cadence, which might never complete before being
-# superseded again) - so Warning keeps advancing step by step even during frequent release
-# periods, while Required keeps counting down from whichever version is currently newest.
+# Remembers, per platform, every OS version this script has seen together with its release date.
+# endoflife.date only ever reports the single newest version, so the script builds the history
+# itself (it runs daily, so it sees every release). From that list:
+#   Warning target  = newest known version released at least $CadenceDaysWarning days ago
+#   Required target = newest known version released at least $CadenceDays days ago
+# Each version has its own deadline - a new release never restarts a countdown. Versions older
+# than the current Required target are pruned. If the file is missing (or in the old format of
+# earlier script versions), tracking starts fresh with the current newest version.
 # This file is written to regardless of $DryRun (it's just bookkeeping of what was observed,
 # not a change to Intune) - only actual policy writes respect $DryRun.
 $VersionStateFilePath = "C:\Skripte\IntuneComplianceMaintainer-VersionState.json"
@@ -472,29 +471,39 @@ function Get-AppProtectionPolicyInfo {
   return [pscustomobject]@{Name=$policy.displayName;CurrentRequired=$policy.minimumRequiredOsVersion;CurrentWarning=$policy.minimumWarningOsVersion}
 }
 
+function ConvertTo-StateDate {
+  # Dates are stored as ISO text in local time (see Save-VersionState). Older files may contain
+  # the "\/Date(ms)\/" format, which ConvertFrom-Json turns into a UTC DateTime - converted back
+  # to local time so deadlines don't shift by the UTC offset.
+  param($Value)
+  if ($Value -is [datetime]) {
+    if ($Value.Kind -eq [DateTimeKind]::Utc) { return $Value.ToLocalTime() }
+    return $Value
+  }
+  return [datetime]::Parse("$Value", [System.Globalization.CultureInfo]::InvariantCulture)
+}
+
 function Get-VersionState {
-  # Loads the persisted per-platform version-tracking state. Returns an empty hashtable if the
-  # file doesn't exist yet (first run) or can't be read.
+  # Loads the persisted per-platform version history: @{ iOS = @{ Versions = List of
+  # @{Version; ReleaseDate} } }. Returns an empty hashtable if the file doesn't exist yet (first
+  # run) or can't be read. Entries in the old format of earlier script versions (TargetVersion /
+  # WarningVersion) are dropped on purpose: tracking for that platform starts fresh with the
+  # current newest version, so the switch to the new rule never blocks a version nobody was warned about.
   param([string]$Path)
   if (-not (Test-Path -Path $Path)) { return @{} }
   try {
     $raw = Get-Content -Path $Path -Raw -Encoding UTF8 | ConvertFrom-Json
     $state = @{}
     foreach ($prop in $raw.PSObject.Properties) {
-      # Dates are stored as ISO text in local time (see Save-VersionState). Older files may
-      # contain the "\/Date(ms)\/" format, which ConvertFrom-Json turns into a UTC DateTime -
-      # converted back to local time so deadlines don't shift by the UTC offset.
-      $d = $prop.Value.TargetVersionReleaseDate
-      if ($d -is [datetime]) {
-        if ($d.Kind -eq [DateTimeKind]::Utc) { $d = $d.ToLocalTime() }
-      } else {
-        $d = [datetime]::Parse("$d", [System.Globalization.CultureInfo]::InvariantCulture)
+      if ($null -eq $prop.Value.Versions) {
+        Write-Log "Version state for $($prop.Name) is in the old format (tracked version $($prop.Value.TargetVersion)) - starting fresh with the current newest version." "WARN"
+        continue
       }
-      $state[$prop.Name] = @{
-        TargetVersion            = $prop.Value.TargetVersion
-        TargetVersionReleaseDate = $d
-        WarningVersion           = $prop.Value.WarningVersion
-      }
+      $list = @(foreach ($v in @($prop.Value.Versions)) {
+        if (-not $v.Version) { continue }
+        @{ Version = "$($v.Version)"; ReleaseDate = (ConvertTo-StateDate $v.ReleaseDate) }
+      })
+      $state[$prop.Name] = @{ Versions = $list }
     }
     return $state
   } catch {
@@ -511,85 +520,104 @@ function Save-VersionState {
     # Write dates as ISO text ("2026-11-09T00:00:00"), not as DateTime objects: Windows
     # PowerShell 5.1 would serialize them as "\/Date(ms)\/", which reads back as UTC.
     $serializable = [ordered]@{}
-    foreach ($key in $State.Keys) {
-      $e = $State[$key]
-      $serializable[$key] = [ordered]@{
-        TargetVersion            = $e.TargetVersion
-        TargetVersionReleaseDate = ([datetime]$e.TargetVersionReleaseDate).ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
-        WarningVersion           = $e.WarningVersion
-      }
+    foreach ($key in ($State.Keys | Sort-Object)) {
+      $versions = @($State[$key].Versions | Sort-Object { [datetime]$_.ReleaseDate }, { Convert-ToComparableVersion $_.Version } | ForEach-Object {
+        [ordered]@{
+          Version     = $_.Version
+          ReleaseDate = ([datetime]$_.ReleaseDate).ToString("yyyy-MM-ddTHH:mm:ss", [System.Globalization.CultureInfo]::InvariantCulture)
+        }
+      })
+      $serializable[$key] = [ordered]@{ Versions = $versions }
     }
-    $serializable | ConvertTo-Json -Depth 5 | Set-Content -Path $Path -Encoding UTF8
+    $serializable | ConvertTo-Json -Depth 6 | Set-Content -Path $Path -Encoding UTF8
   } catch {
     Write-Log "Could not save version state file '$Path': $($_.Exception.Message)" "ERROR"
   }
 }
 
+function Get-HighestVersionEntry {
+  # Returns the entry with the highest version number from a list of @{Version; ReleaseDate}, or $null.
+  # (Plain foreach on purpose: @() around the list fails under Windows PowerShell 5.1 for some inputs.)
+  param($Entries)
+  $best = $null
+  foreach ($e in $Entries) {
+    if ($null -eq $e) { continue }
+    if ($null -eq $best -or (Compare-OsVersion $e.Version $best.Version) -gt 0) { $best = $e }
+  }
+  return $best
+}
+
 function Resolve-CadenceTargets {
-  # Decides the actual version string to enforce for Warning and for Required/Block this run
-  # (or $null if not yet effective), given the persisted tracking state and the currently
-  # latest-known OS version. Mutates $State (the caller is responsible for persisting it).
+  # Decides the version string to enforce for Warning and for Required/Block this run (or $null
+  # if nothing is due yet), from the persisted version history and the currently newest version.
+  # Mutates $State (the caller is responsible for persisting it).
   #
-  # Behaviour:
-  # - First time seeing this platform: start tracking the current latest version.
-  # - Same latest version as last run: keep counting down from its own release date as usual.
-  # - A NEWER version has appeared since last run: the previously-tracked version is promoted
-  #   straight to the Warning target (bypassing its own Warning cadence, which may not have had
-  #   time to elapse), and tracking resets to the new version for the ongoing Required countdown.
+  # Rule: every version keeps its own release date. Warning = the newest known version released
+  # at least $CadenceDaysWarning days ago, Required = the newest known version released at least
+  # $CadenceDays days ago. A new release is only added to the history - it never restarts a
+  # countdown (Apple ships an update every few weeks, so a restarting countdown would never
+  # reach $CadenceDays) and never moves Warning ahead of its own deadline.
   param([hashtable]$State,[string]$Platform,[psobject]$Latest,[int]$CadenceDays,[int]$CadenceDaysWarning,[datetime]$Now,[bool]$ForceApply)
 
   $entry = $State[$Platform]
-  if ($entry) {
-    # Plausibility check against what we tracked so far: endoflife.date is a community data
-    # source, and a wrong value would be written into every policy (and never be lowered again
-    # with $AllowDowngrade = $false). A jump of more than one major version is refused.
-    $trackedMajor = [int](Convert-ToComparableVersion $entry.TargetVersion).Split('.')[0]
-    $latestMajor  = [int](Convert-ToComparableVersion $Latest.Version).Split('.')[0]
-    if ($latestMajor -gt $trackedMajor + 1) {
-      throw "Implausible version from endoflife.date for ${Platform}: $($Latest.Version) (currently tracked: $($entry.TargetVersion)). Refusing to use it. If this is correct, delete the platform's entry in '$VersionStateFilePath'."
-    }
-  }
   if (-not $entry) {
-    $entry = @{ TargetVersion = $Latest.Version; TargetVersionReleaseDate = $Latest.ReleaseDate; WarningVersion = $null }
+    $entry = @{ Versions = @() }
     $State[$Platform] = $entry
   }
-  elseif ((Compare-OsVersion $Latest.Version $entry.TargetVersion) -lt 0) {
-    # endoflife.date reports an OLDER version than the one already tracked (data glitch or a
-    # pulled release). Never step backwards - keep tracking the known newer version.
-    Write-Log "Platform ${Platform}: endoflife.date reports $($Latest.Version), which is older than the tracked $($entry.TargetVersion) - keeping $($entry.TargetVersion)." "WARN"
+  $highest = Get-HighestVersionEntry $entry.Versions
+
+  if ($highest) {
+    # Plausibility check against what we know so far: endoflife.date is a community data source,
+    # and a wrong value would be written into every policy (and never be lowered again with
+    # $AllowDowngrade = $false). A jump of more than one major version is refused.
+    $knownMajor  = [int](Convert-ToComparableVersion $highest.Version).Split('.')[0]
+    $latestMajor = [int](Convert-ToComparableVersion $Latest.Version).Split('.')[0]
+    if ($latestMajor -gt $knownMajor + 1) {
+      throw "Implausible version from endoflife.date for ${Platform}: $($Latest.Version) (highest known: $($highest.Version)). Refusing to use it. If this is correct, delete the platform's entry in '$VersionStateFilePath'."
+    }
   }
-  elseif ((Compare-OsVersion $Latest.Version $entry.TargetVersion) -gt 0) {
-    Write-Log "Platform ${Platform}: newer version detected ($($entry.TargetVersion) -> $($Latest.Version)). Promoting $($entry.TargetVersion) to the Warning target." "INFO"
-    $entry.WarningVersion = $entry.TargetVersion
-    $entry.TargetVersion = $Latest.Version
-    $entry.TargetVersionReleaseDate = $Latest.ReleaseDate
+
+  if (-not $highest -or (Compare-OsVersion $Latest.Version $highest.Version) -gt 0) {
+    if ($highest) { Write-Log "Platform ${Platform}: new version $($Latest.Version) (released $($Latest.ReleaseDate.ToString('yyyy-MM-dd'))) added to the history." "INFO" }
+    $entry.Versions = @($entry.Versions) + @(@{ Version = $Latest.Version; ReleaseDate = $Latest.ReleaseDate })
+    $highest = Get-HighestVersionEntry $entry.Versions
+  }
+  elseif ((Compare-OsVersion $Latest.Version $highest.Version) -lt 0) {
+    # endoflife.date reports an OLDER version than one already known (data glitch or a pulled
+    # release). Never step backwards - it is not added.
+    Write-Log "Platform ${Platform}: endoflife.date reports $($Latest.Version), which is older than the known $($highest.Version) - ignored." "WARN"
   }
 
-  $warningDeadline  = ([datetime]$entry.TargetVersionReleaseDate).AddDays($CadenceDaysWarning)
-  $requiredDeadline = ([datetime]$entry.TargetVersionReleaseDate).AddDays($CadenceDays)
-
-  $requiredTarget = if ($ForceApply -or $Now -ge $requiredDeadline) { $entry.TargetVersion } else { $null }
-
-  # Warning normally tracks the current TargetVersion once ITS OWN Warning cadence elapses. If a
-  # newer version superseded the previous one before that could happen, the previous version was
-  # promoted (see above) and is used in the meantime. But once the current TargetVersion's own
-  # Warning cadence elapses too, it takes over from the promoted value - it's newer/higher and its
-  # own time has now come; the promoted value is cleared so future runs behave normally again.
-  if ($ForceApply -or $Now -ge $warningDeadline) {
-    $warningTarget = $entry.TargetVersion
-    $entry.WarningVersion = $null
-  } elseif ($entry.WarningVersion) {
-    $warningTarget = $entry.WarningVersion
+  if ($ForceApply) {
+    $warningEntry  = $highest
+    $requiredEntry = $highest
   } else {
-    $warningTarget = $null
+    $warningEntry  = Get-HighestVersionEntry ($entry.Versions | Where-Object { $Now -ge ([datetime]$_.ReleaseDate).AddDays($CadenceDaysWarning) })
+    $requiredEntry = Get-HighestVersionEntry ($entry.Versions | Where-Object { $Now -ge ([datetime]$_.ReleaseDate).AddDays($CadenceDays) })
+  }
+  # Warning never below Block (only possible if $CadenceDaysWarning > $CadenceDays).
+  if ($requiredEntry -and (-not $warningEntry -or (Compare-OsVersion $requiredEntry.Version $warningEntry.Version) -gt 0)) {
+    $warningEntry = $requiredEntry
   }
 
+  # Prune: versions older than the current Required target can never be a target again.
+  if ($requiredEntry) {
+    $cutoff = [datetime]$requiredEntry.ReleaseDate
+    $entry.Versions = @($entry.Versions | Where-Object { [datetime]$_.ReleaseDate -ge $cutoff })
+  }
+
+  $known = ($entry.Versions | Sort-Object { [datetime]$_.ReleaseDate } | ForEach-Object { "$($_.Version) ($(([datetime]$_.ReleaseDate).ToString('yyyy-MM-dd')))" }) -join ", "
+  Write-Log "Platform ${Platform}: known versions: $known | Warning target: $(if ($warningEntry) { $warningEntry.Version } else { '-' }) | Required target: $(if ($requiredEntry) { $requiredEntry.Version } else { '-' })" "INFO"
+
+  # Dates shown in the result rows refer to the newest known version: when it becomes the
+  # Warning and the Required target.
+  $newestRelease = [datetime]$highest.ReleaseDate
   return [pscustomobject]@{
-    WarningTarget         = $warningTarget
-    RequiredTarget        = $requiredTarget
-    ReleaseDate            = $entry.TargetVersionReleaseDate
-    WarningEffectiveDate   = $warningDeadline
-    RequiredEffectiveDate  = $requiredDeadline
+    WarningTarget          = if ($warningEntry) { $warningEntry.Version } else { $null }
+    RequiredTarget         = if ($requiredEntry) { $requiredEntry.Version } else { $null }
+    ReleaseDate            = $newestRelease
+    WarningEffectiveDate   = $newestRelease.AddDays($CadenceDaysWarning)
+    RequiredEffectiveDate  = $newestRelease.AddDays($CadenceDays)
   }
 }
 
